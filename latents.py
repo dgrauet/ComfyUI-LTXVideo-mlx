@@ -1,5 +1,3 @@
-from typing import Optional
-
 import comfy.utils
 import comfy_extras.nodes_lt as nodes_lt
 import numpy as np
@@ -7,6 +5,7 @@ import torch
 from comfy.ldm.lightricks.vae.audio_vae import LATENT_DOWNSAMPLE_FACTOR
 from comfy.nested_tensor import NestedTensor
 
+from .iclora_attention import set_last_guide_attention_strength
 from .nodes_registry import comfy_node
 
 
@@ -88,121 +87,6 @@ class LTXVSelectLatents:
         except Exception as e:
             print(f"[LTXVSelectLatents] Error: {str(e)}")
             raise
-
-
-@comfy_node(name="LTXVAddLatents")
-class LTXVAddLatents:
-    """
-    Concatenates two video latents along the frames dimension.
-
-    Features:
-    - Validates dimension compatibility
-    - Handles device placement
-    - Preserves noise masks with proper handling
-    - Supports batch processing
-    """
-
-    @classmethod
-    def INPUT_TYPES(s):
-        return {
-            "required": {
-                "latents1": ("LATENT",),
-                "latents2": ("LATENT",),
-            }
-        }
-
-    RETURN_TYPES = ("LATENT",)
-    FUNCTION = "add_latents"
-    CATEGORY = "latent/video"
-    DESCRIPTION = (
-        "Concatenates two video latents along the frames dimension. "
-        "latents1 and latents2 must have the same dimensions except for the frames dimension."
-    )
-
-    def add_latents(
-        self, latents1: torch.Tensor, latents2: torch.Tensor
-    ) -> torch.Tensor:
-        """
-        Concatenates two video latents along the frames dimension.
-
-        Args:
-            latents1 (dict): First video latent dictionary
-            latents2 (dict): Second video latent dictionary
-
-        Returns:
-            tuple: Contains concatenated latent dictionary
-
-        Raises:
-            ValueError: If latent dimensions don't match
-            RuntimeError: If tensor operations fail
-        """
-        try:
-            s = latents1.copy()
-            video_latent1 = latents1["samples"]
-            video_latent2 = latents2["samples"]
-
-            # Ensure tensors are on the same device
-            target_device = video_latent1.device
-            video_latent2 = video_latent2.to(target_device)
-
-            # Validate dimensions
-            self._validate_dimensions(video_latent1, video_latent2)
-
-            # Concatenate along frames dimension
-            s["samples"] = torch.cat([video_latent1, video_latent2], dim=2)
-
-            # Handle noise masks
-            s["noise_mask"] = self._merge_noise_masks(
-                latents1, latents2, video_latent1.shape[2], video_latent2.shape[2]
-            )
-
-            return (s,)
-
-        except Exception as e:
-            print(f"[LTXVAddLatents] Error: {str(e)}")
-            raise
-
-    def _validate_dimensions(self, latent1: torch.Tensor, latent2: torch.Tensor):
-        """Validates that latent dimensions match except for frames."""
-        # video latents
-        if latent1.ndim == 5 and latent2.ndim == 5:
-            b1, c1, f1, h1, w1 = latent1.shape
-            b2, c2, f2, h2, w2 = latent2.shape
-
-            if not (b1 == b2 and c1 == c2 and h1 == h2 and w1 == w2):
-                raise ValueError(
-                    f"Latent dimensions must match (except frames dimension).\n"
-                    f"Got shapes {latent1.shape} and {latent2.shape}"
-                )
-        # audio latents
-        elif latent1.ndim == 4 and latent2.ndim == 4:
-            b1, c1, f1, s1 = latent1.shape
-            b2, c2, f2, s2 = latent2.shape
-
-            if not (b1 == b2 and c1 == c2 and s1 == s2):
-                raise ValueError(
-                    f"Latent dimensions must match (except frames dimension).\n"
-                    f"Got shapes {latent1.shape} and {latent2.shape}"
-                )
-        else:
-            raise ValueError(
-                f"Latent dimensions must be 4 (audio) or 5 (video) for both inputs.\n"
-                f"Got shapes {latent1.shape} and {latent2.shape}"
-            )
-
-    def _merge_noise_masks(
-        self, latents1: torch.Tensor, latents2: torch.Tensor, frames1: int, frames2: int
-    ) -> Optional[torch.Tensor]:
-        """Merges noise masks from both latents with proper handling."""
-        if "noise_mask" in latents1 and "noise_mask" in latents2:
-            return torch.cat([latents1["noise_mask"], latents2["noise_mask"]], dim=2)
-        elif "noise_mask" in latents1 and latents1["noise_mask"] is not None:
-            zeros = torch.zeros_like(latents1["noise_mask"][:, :, :frames2, :, :])
-            return torch.cat([latents1["noise_mask"], zeros], dim=2)
-        elif "noise_mask" in latents2 and latents2["noise_mask"] is not None:
-            zeros = torch.zeros_like(latents2["noise_mask"][:, :, :frames1, :, :])
-            return torch.cat([zeros, latents2["noise_mask"]], dim=2)
-        return None
 
 
 @comfy_node(name="LTXVSetVideoLatentNoiseMasks")
@@ -397,102 +281,47 @@ class LTXVDilateLatent:
         return (latent,)
 
 
-@comfy_node(name="LTXVAddLatentGuide")
-class LTXVAddLatentGuide:
-    @classmethod
-    def INPUT_TYPES(s):
-        return {
-            "required": {
-                "vae": ("VAE",),
-                "positive": ("CONDITIONING",),
-                "negative": ("CONDITIONING",),
-                "latent": ("LATENT",),
-                "guiding_latent": ("LATENT",),
-                "latent_idx": (
-                    "INT",
-                    {
-                        "default": 0,
-                        "min": -9999,
-                        "max": 9999,
-                        "step": 1,
-                        "tooltip": "Latent index to start the conditioning at. Can be negative to"
-                        "indicate that the conditioning is on the frames before the latent.",
-                    },
-                ),
-                "strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0}),
-            }
-        }
+def add_latent_guide(
+    *,
+    vae,
+    positive,
+    negative,
+    latent,
+    guiding_latent,
+    latent_idx,
+    strength,
+    attention_mask=None,
+):
+    """Pin an already-encoded latent as a guide, via ComfyUI's native node.
 
-    RETURN_TYPES = ("CONDITIONING", "CONDITIONING", "LATENT")
-    RETURN_NAMES = ("positive", "negative", "latent")
+    ComfyUI ships LTXVAddLatentGuide itself (Comfy-Org/ComfyUI#16176), so the
+    implementation lives there rather than being duplicated here; this is only the
+    call-shape adapter the pack's samplers want -- keyword arguments and a plain
+    tuple instead of a NodeOutput.
 
-    CATEGORY = "ltxtricks"
-    FUNCTION = "generate"
-
-    DESCRIPTION = "Adds a keyframe or a video segment at a specific frame index."
-
-    def generate(
-        self, vae, positive, negative, latent, guiding_latent, latent_idx, strength
-    ):
-        noise_mask = nodes_lt.get_noise_mask(latent)
-        latent = latent["samples"]
-        guide = guiding_latent["samples"]
-
-        # Record original (pre-dilation) guide latent shape for spatial mask downsampling
-        guide_orig_shape = list(guide.shape[2:])  # [F, H_small, W_small]
-
-        assert (
-            latent.shape[4] % guide.shape[4] == 0
-            and latent.shape[3] % guide.shape[3] == 0
-        ), "The ratio of the height and width of the latents and optional_guiding_latents must be an integer"
-
-        guiding_latent = LTXVDilateLatent().dilate_latent(
-            guiding_latent,
-            horizontal_scale=latent.shape[4] // guide.shape[4],
-            vertical_scale=latent.shape[3] // guide.shape[3],
-        )[0]
-
-        guide = guiding_latent["samples"]
-        guide_mask = guiding_latent.get("noise_mask", None)
-
-        # Pre-filter token count = product of dilated spatial dims
-        # (before grid_mask filtering removes padding positions)
-        iclora_tokens_added = guide.shape[2] * guide.shape[3] * guide.shape[4]
-
-        scale_factors = vae.downscale_index_formula
-
-        if latent_idx <= 0:
-            frame_idx = latent_idx * scale_factors[0]
-        else:
-            frame_idx = 1 + (latent_idx - 1) * scale_factors[0]
-
-        positive, negative, latent, noise_mask = nodes_lt.LTXVAddGuide.append_keyframe(
-            positive=positive,
-            negative=negative,
-            frame_idx=frame_idx,
-            latent_image=latent,
-            noise_mask=noise_mask,
-            guiding_latent=guide,
-            strength=strength,
-            scale_factors=scale_factors,
-            guide_mask=guide_mask,
-        )
-
-        # Track this guide in guide_attention_entries for per-reference attention control.
-        from .iclora_attention import append_guide_attention_entry
-
-        positive = append_guide_attention_entry(
-            positive, iclora_tokens_added, guide_orig_shape
-        )
-        negative = append_guide_attention_entry(
-            negative, iclora_tokens_added, guide_orig_shape
-        )
-
-        return (
-            positive,
-            negative,
-            {"samples": latent, "noise_mask": noise_mask},
-        )
+    Deliberately does not forward pixel_frame_offset: that input exists only in
+    Lightricks' ComfyUI fork, and the pack has to keep working against a stock
+    install.
+    """
+    positive, negative, latent = nodes_lt.LTXVAddLatentGuide.execute(
+        positive=positive,
+        negative=negative,
+        vae=vae,
+        latent=latent,
+        guiding_latent=guiding_latent,
+        latent_idx=latent_idx,
+        strength=strength,
+        attention_mask=attention_mask,
+    )
+    if attention_mask is None:
+        # The core node records `strength` as the guide's attention strength too, so a
+        # weakly pinned guide would also become weakly attended. The implementation this
+        # replaced always left attention at full strength, and the samplers calling this
+        # pass strengths well below 1.0 (0.15 in the tiled sampler, 0.5 when extending),
+        # so keep the two decoupled rather than silently reweighting their attention.
+        positive = set_last_guide_attention_strength(positive, 1.0)
+        negative = set_last_guide_attention_strength(negative, 1.0)
+    return positive, negative, latent
 
 
 @comfy_node(name="LTXVImgToVideoConditionOnly")

@@ -1,7 +1,12 @@
+# Required for HDR primaries (same as ltx-core); no baked-matrix fallback.
+colour-science>=0.4.4
 diffusers
 einops
 huggingface_hub>=0.25.2
+kornia
 ninja~=1.11.1.4
-transformers[timm]>=4.50.0
+# Required for HDR EXR read/write (same as ltx-pipelines); no OpenCV EXR fallback.
+openimageio
+transformers>=4.50.0
 ltx-core-mlx @ git+https://github.com/dgrauet/ltx-2-mlx@v0.14.11#subdirectory=packages/ltx-core-mlx ; sys_platform == "darwin"
 ltx-pipelines-mlx @ git+https://github.com/dgrauet/ltx-2-mlx@v0.14.11#subdirectory=packages/ltx-pipelines-mlx ; sys_platform == "darwin"
