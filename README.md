@@ -74,6 +74,14 @@ What changes on a 2.5 pack:
 
 Not available yet in the MLX nodes: auto-predicted duration (`num_frames` stays explicit), the diffusion video decoder, DFR and HDR IC-LoRA. The IC-LoRA sampler loads 2.5 packs, but needs an IC-LoRA trained for 2.5.
 
+Ready-made LTX-2.5 workflows live in `example_workflows/mlx/`, each with a `_LowVRAM` variant (q4 pack, `memory_profile=low_vram`):
+
+* [`MLX_LTX-2.5_T2V_Single_Stage.json`](./example_workflows/mlx/MLX_LTX-2.5_T2V_Single_Stage.json) — distilled, 8 steps
+* [`MLX_LTX-2.5_T2V_I2V_Two_Stage.json`](./example_workflows/mlx/MLX_LTX-2.5_T2V_I2V_Two_Stage.json) — Euler + CFG, 30 + 3 steps
+* [`MLX_LTX-2.5_T2V_I2V_Two_Stage_HQ.json`](./example_workflows/mlx/MLX_LTX-2.5_T2V_I2V_Two_Stage_HQ.json) — res_2s + CFG, 15 + 3 steps
+
+On a 32GB Mac, open the `_LowVRAM` variant and change `model_dir` on both loaders to `dgrauet/ltx-2.5-mlx-q8`.
+
 Memory: the 2.5 q8 text encoder peaks around 20GB while encoding (about 14GB for Gemma 3 on 2.3), so on a 32GB Mac use `memory_profile=low_vram` and expect the first run after a cold start to be slow while the weights are read from disk.
 
 
