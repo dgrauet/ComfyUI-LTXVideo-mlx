@@ -76,10 +76,11 @@ class LTXVMLXBaseSampler:
             compute_audio_token_count,
             compute_video_positions,
         )
-        from ltx_pipelines_mlx.scheduler import DISTILLED_SIGMAS
 
+        from .mlx_pack import default_image_crf, distilled_sigmas, run_distilled_stage
         from .mlx_utils import mx_audio_to_torch, mx_video_frames_to_torch
 
+        model_dir = model.model_dir
         video_embeds = conditioning["video_embeds"]
         audio_embeds = conditioning["audio_embeds"]
         neg_video_embeds = conditioning.get("neg_video_embeds")
@@ -110,7 +111,7 @@ class LTXVMLXBaseSampler:
 
             vae.load_encoder()
             pil_image = torch_image_to_pil(image)
-            img_tensor = prepare_image_for_encoding(pil_image, height, width)
+            img_tensor = prepare_image_for_encoding(pil_image, height, width, crf=default_image_crf(model_dir))
             ref_latent = vae.encoder.encode(img_tensor[:, :, None, :, :])
             _materialize(ref_latent)
             vae.unload_encoder()
@@ -124,7 +125,7 @@ class LTXVMLXBaseSampler:
         dit = model.transformer
 
         # Sigma schedule
-        sigmas = DISTILLED_SIGMAS[: steps + 1] if steps < len(DISTILLED_SIGMAS) else DISTILLED_SIGMAS
+        sigmas = distilled_sigmas(model_dir, steps)
 
         # Build model
         x0_model = X0Model(dit)
@@ -159,9 +160,10 @@ class LTXVMLXBaseSampler:
                 sigmas=sigmas,
             )
         else:
-            from ltx_pipelines_mlx.utils.samplers import denoise_loop
-
-            output = denoise_loop(
+            # Deterministic Euler on LTX-2.3, ancestral (SDE) Euler on LTX-2.5.
+            output = run_distilled_stage(
+                model_dir,
+                seed=seed,
                 model=x0_model,
                 video_state=video_state,
                 audio_state=audio_state,
@@ -224,7 +226,6 @@ def _run_two_stage_pipeline(
     ``LTX2_TEACACHE_COEFFICIENTS``. Stage 2 (distilled-LoRA refine) is
     identical in both modes.
     """
-    import json
 
     from ltx_core_mlx.components.guiders import (
         MultiModalGuiderParams,
@@ -246,7 +247,6 @@ def _run_two_stage_pipeline(
     from ltx_core_mlx.loader.primitives import LoraStateDictWithStrength, StateDict
     from ltx_core_mlx.loader.sd_ops import LTXV_LORA_COMFY_RENAMING_MAP
     from ltx_core_mlx.model.transformer.model import LTXModel, LTXModelConfig, X0Model
-    from ltx_core_mlx.model.upsampler import LatentUpsampler
     from ltx_core_mlx.utils.image import prepare_image_for_encoding
     from ltx_core_mlx.utils.memory import aggressive_cleanup
     from ltx_core_mlx.utils.positions import (
@@ -255,12 +255,23 @@ def _run_two_stage_pipeline(
         compute_video_positions,
     )
     from ltx_core_mlx.utils.weights import apply_quantization, load_split_safetensors
-    from ltx_pipelines_mlx.scheduler import STAGE_2_SIGMAS, ltx2_schedule
+    from ltx_pipelines_mlx.scheduler import ltx2_schedule
     from ltx_pipelines_mlx.utils.samplers import denoise_loop, guided_denoise_loop, res2s_denoise_loop
 
+    from .mlx_pack import (
+        check_teacache_supported,
+        default_image_crf,
+        load_upsampler,
+        resolve_distilled_lora,
+        stage2_sigmas,
+    )
     from .mlx_utils import mx_audio_to_torch, mx_video_frames_to_torch, torch_image_to_pil
 
     model_dir = model.model_dir
+    # Fail before any model load on unsupported combinations / missing files.
+    check_teacache_supported(model_dir, enable_teacache)
+    lora_path = resolve_distilled_lora(model_dir, distilled_lora)
+    image_crf = default_image_crf(model_dir)
     video_embeds = conditioning["video_embeds"]
     audio_embeds = conditioning["audio_embeds"]
     neg_video_embeds = conditioning.get("neg_video_embeds")
@@ -282,21 +293,13 @@ def _run_two_stage_pipeline(
     weights = load_split_safetensors(dev_path, prefix="transformer.")
     apply_quantization(dit, weights)
     dit.load_weights(list(weights.items()))
+    # Keep no second reference to the weights: the LoRA fusion below replaces
+    # them, and a lingering dict would pin the pre-fusion copy for all of stage 2.
+    del weights
     aggressive_cleanup()
 
     # --- Load upsampler ---
-    upsampler_name = "spatial_upscaler_x2_v1_1"
-    config_path = model_dir / f"{upsampler_name}_config.json"
-    weights_path = model_dir / f"{upsampler_name}.safetensors"
-    if config_path.exists():
-        config = json.loads(config_path.read_text()).get("config", {})
-        upsampler = LatentUpsampler.from_config(config)
-    else:
-        upsampler = LatentUpsampler()
-    if weights_path.exists():
-        up_weights = load_split_safetensors(weights_path, prefix=f"{upsampler_name}.")
-        upsampler.load_weights(list(up_weights.items()))
-    aggressive_cleanup()
+    upsampler = load_upsampler(model_dir)
 
     # --- Stage 1: Half resolution with CFG ---
     half_h, half_w = height // 2, width // 2
@@ -317,7 +320,7 @@ def _run_two_stage_pipeline(
         pil_image = torch_image_to_pil(image)
         enc_h = H_half * 32
         enc_w = W_half * 32
-        img_tensor = prepare_image_for_encoding(pil_image, enc_h, enc_w)
+        img_tensor = prepare_image_for_encoding(pil_image, enc_h, enc_w, crf=image_crf)
         ref_latent = vae.encoder.encode(img_tensor[:, :, None, :, :])
         ref_tokens = ref_latent.transpose(0, 2, 3, 4, 1).reshape(1, -1, 128)
         condition = VideoConditionByLatentIndex(frame_indices=[0], clean_latent=ref_tokens, strength=1.0)
@@ -408,20 +411,27 @@ def _run_two_stage_pipeline(
             remapped[new_key] = value
         return remapped
 
-    lora_path = model_dir / distilled_lora
-    if lora_path.exists():
-        import mlx.utils
+    import mlx.utils
 
-        lora_raw = dict(mx.load(str(lora_path)))
-        lora_remapped = _remap_lora_keys(lora_raw)
-        flat_params = mlx.utils.tree_flatten(dit.parameters())
-        flat_model = {k: v for k, v in flat_params if isinstance(v, mx.array)}
-        model_sd = StateDict(sd=flat_model, size=0, dtype=set())
-        lora_sd = StateDict(sd=lora_remapped, size=0, dtype=set())
-        lora_with_strength = LoraStateDictWithStrength(lora_sd, distilled_lora_strength)
-        fused = apply_loras(model_sd, [lora_with_strength])
-        dit.load_weights(list(fused.sd.items()))
-        aggressive_cleanup()
+    lora_raw = dict(mx.load(str(lora_path)))
+    lora_remapped = _remap_lora_keys(lora_raw)
+    flat_params = mlx.utils.tree_flatten(dit.parameters())
+    flat_model = {k: v for k, v in flat_params if isinstance(v, mx.array)}
+    model_sd = StateDict(sd=flat_model, size=0, dtype=set())
+    lora_sd = StateDict(sd=lora_remapped, size=0, dtype=set())
+    lora_with_strength = LoraStateDictWithStrength(lora_sd, distilled_lora_strength)
+    fused = apply_loras(model_sd, [lora_with_strength])
+    dit.load_weights(list(fused.sd.items()))
+    # Drop every reference to the pre-fusion weights and the LoRA, then
+    # materialize the fused graph block by block so each block's originals
+    # are freed as it goes. Without this the dev weights, the fused weights
+    # and the LoRA all stay resident through stage 2 (~50GB peak on q8).
+    del fused, model_sd, flat_model, flat_params, lora_sd, lora_with_strength, lora_remapped, lora_raw
+    aggressive_cleanup()
+    for block in dit.transformer_blocks:
+        _materialize(block.parameters())
+    _materialize(dit.parameters())
+    aggressive_cleanup()
 
     # --- Upscale ---
     video_half = video_patchifier.unpatchify(output_1.video_latent, (F, H_half, W_half))
@@ -442,7 +452,7 @@ def _run_two_stage_pipeline(
     if pil_image is not None:
         enc_h_full = H_full * 32
         enc_w_full = W_full * 32
-        img_tensor = prepare_image_for_encoding(pil_image, enc_h_full, enc_w_full)
+        img_tensor = prepare_image_for_encoding(pil_image, enc_h_full, enc_w_full, crf=image_crf)
         ref_latent = vae.encoder.encode(img_tensor[:, :, None, :, :])
         ref_tokens = ref_latent.transpose(0, 2, 3, 4, 1).reshape(1, -1, 128)
         conditionings_2.append(VideoConditionByLatentIndex(frame_indices=[0], clean_latent=ref_tokens, strength=1.0))
@@ -453,7 +463,7 @@ def _run_two_stage_pipeline(
 
     # --- Stage 2: Refine at full resolution ---
     video_tokens, _ = video_patchifier.patchify(video_upscaled)
-    sigmas_2 = STAGE_2_SIGMAS[: stage2_steps + 1] if stage2_steps < len(STAGE_2_SIGMAS) else STAGE_2_SIGMAS
+    sigmas_2 = stage2_sigmas(stage2_steps)
     start_sigma = sigmas_2[0]
 
     mx.random.seed(seed + 2)
@@ -543,7 +553,10 @@ class LTXVMLXTwoStageSampler:
                 "image": ("IMAGE",),
                 "guider_config": ("LTXV_MLX_GUIDER_CONFIG",),
                 "dev_transformer": ("STRING", {"default": "transformer-dev.safetensors"}),
-                "distilled_lora": ("STRING", {"default": "ltx-2.3-22b-distilled-lora-384-1.1.safetensors"}),
+                "distilled_lora": ("STRING", {
+                    "default": "auto",
+                    "tooltip": "Distilled LoRA filename inside the model pack. 'auto' picks the one the pack ships.",
+                }),
                 "distilled_lora_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05}),
                 "enable_teacache": ("BOOLEAN", {"default": False}),
                 "teacache_thresh": ("FLOAT", {"default": LTX2_TEACACHE_THRESH, "min": 0.0, "max": 2.0, "step": 0.05}),
@@ -569,7 +582,7 @@ class LTXVMLXTwoStageSampler:
         image=None,
         guider_config: dict | None = None,
         dev_transformer: str = "transformer-dev.safetensors",
-        distilled_lora: str = "ltx-2.3-22b-distilled-lora-384-1.1.safetensors",
+        distilled_lora: str = "auto",
         distilled_lora_strength: float = 1.0,
         enable_teacache: bool = False,
         teacache_thresh: float | None = None,
@@ -619,7 +632,10 @@ class LTXVMLXTwoStageHQSampler:
                 "image": ("IMAGE",),
                 "guider_config": ("LTXV_MLX_GUIDER_CONFIG",),
                 "dev_transformer": ("STRING", {"default": "transformer-dev.safetensors"}),
-                "distilled_lora": ("STRING", {"default": "ltx-2.3-22b-distilled-lora-384-1.1.safetensors"}),
+                "distilled_lora": ("STRING", {
+                    "default": "auto",
+                    "tooltip": "Distilled LoRA filename inside the model pack. 'auto' picks the one the pack ships.",
+                }),
                 "distilled_lora_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05}),
                 "enable_teacache": ("BOOLEAN", {"default": False}),
                 "teacache_thresh": ("FLOAT", {"default": LTX2_HQ_TEACACHE_THRESH, "min": 0.0, "max": 2.0, "step": 0.05}),
@@ -645,7 +661,7 @@ class LTXVMLXTwoStageHQSampler:
         image=None,
         guider_config: dict | None = None,
         dev_transformer: str = "transformer-dev.safetensors",
-        distilled_lora: str = "ltx-2.3-22b-distilled-lora-384-1.1.safetensors",
+        distilled_lora: str = "auto",
         distilled_lora_strength: float = 1.0,
         enable_teacache: bool = False,
         teacache_thresh: float | None = None,
@@ -897,7 +913,6 @@ class LTXVMLXICLoRASampler:
         width=704, height=480, num_frames=97, seed=42, steps=8,
         image=None, stage2_steps=3, conditioning_attention_strength=1.0,
     ):
-        import json
         import logging
         from pathlib import Path
 
@@ -913,18 +928,19 @@ class LTXVMLXICLoRASampler:
         from ltx_core_mlx.conditioning.types.reference_video_cond import VideoConditionByReferenceLatent
         from ltx_core_mlx.loader import LTXV_LORA_COMFY_RENAMING_MAP, LoraStateDictWithStrength, SafetensorsStateDictLoader, StateDict, apply_loras
         from ltx_core_mlx.model.transformer.model import X0Model
-        from ltx_core_mlx.model.upsampler import LatentUpsampler
         from ltx_core_mlx.utils.image import prepare_image_for_encoding
         from ltx_core_mlx.utils.memory import aggressive_cleanup
         from ltx_core_mlx.utils.positions import compute_audio_positions, compute_audio_token_count, compute_video_positions
-        from ltx_core_mlx.utils.weights import apply_quantization, load_split_safetensors
-        from ltx_pipelines_mlx.scheduler import DISTILLED_SIGMAS, STAGE_2_SIGMAS
+        from ltx_core_mlx.utils.weights import apply_quantization
+        from ltx_pipelines_mlx.scheduler import DISTILLED_SIGMAS, shorten_schedule
         from ltx_pipelines_mlx.utils.samplers import denoise_loop
 
+        from .mlx_pack import default_image_crf, load_upsampler, stage2_sigmas
         from .mlx_utils import mx_audio_to_torch, mx_video_frames_to_torch, torch_image_to_pil
 
         logger = logging.getLogger(__name__)
         model_dir = model.model_dir
+        image_crf = default_image_crf(model_dir)
         video_embeds = conditioning["video_embeds"]
         audio_embeds = conditioning["audio_embeds"]
         video_patchifier = VideoLatentPatchifier()
@@ -975,7 +991,7 @@ class LTXVMLXICLoRASampler:
         pil_image = None
         if image is not None:
             pil_image = torch_image_to_pil(image)
-            img_t = prepare_image_for_encoding(pil_image, H_half * 32, W_half * 32)
+            img_t = prepare_image_for_encoding(pil_image, H_half * 32, W_half * 32, crf=image_crf)
             ref_lat = vae.encoder.encode(img_t[:, :, None, :, :])
             _materialize(ref_lat)
             video_state = apply_conditioning(
@@ -1011,7 +1027,7 @@ class LTXVMLXICLoRASampler:
         video_state = ic_cond.apply(video_state, (F, H_half, W_half))
 
         # Denoise Stage 1
-        sigmas_1 = DISTILLED_SIGMAS[: steps + 1] if steps < len(DISTILLED_SIGMAS) else DISTILLED_SIGMAS
+        sigmas_1 = shorten_schedule(DISTILLED_SIGMAS, steps, keep="start")
         output_1 = denoise_loop(
             model=X0Model(dit), video_state=video_state, audio_state=audio_state,
             video_text_embeds=video_embeds, audio_text_embeds=audio_embeds, sigmas=sigmas_1,
@@ -1023,12 +1039,7 @@ class LTXVMLXICLoRASampler:
 
         # --- Stage 2: Upscale + refine (clean model) ---
         vae.load_encoder()
-        upsampler_name = "spatial_upscaler_x2_v1_1"
-        config_path = model_dir / f"{upsampler_name}_config.json"
-        weights_path = model_dir / f"{upsampler_name}.safetensors"
-        upsampler = LatentUpsampler.from_config(json.loads(config_path.read_text()).get("config", {})) if config_path.exists() else LatentUpsampler()
-        if weights_path.exists():
-            upsampler.load_weights(list(load_split_safetensors(weights_path, prefix=f"{upsampler_name}.").items()))
+        upsampler = load_upsampler(model_dir)
         aggressive_cleanup()
 
         v = video_half.transpose(0, 2, 3, 4, 1)
@@ -1040,7 +1051,7 @@ class LTXVMLXICLoRASampler:
 
         conds_2 = []
         if pil_image is not None:
-            img_t2 = prepare_image_for_encoding(pil_image, H_full * 32, W_full * 32)
+            img_t2 = prepare_image_for_encoding(pil_image, H_full * 32, W_full * 32, crf=image_crf)
             ref_lat2 = vae.encoder.encode(img_t2[:, :, None, :, :])
             conds_2.append(VideoConditionByLatentIndex(frame_indices=[0], clean_latent=ref_lat2.transpose(0, 2, 3, 4, 1).reshape(1, -1, 128), strength=1.0))
 
@@ -1052,7 +1063,7 @@ class LTXVMLXICLoRASampler:
         model.load()
 
         video_tokens_up, _ = video_patchifier.patchify(video_upscaled)
-        sigmas_2 = STAGE_2_SIGMAS[: stage2_steps + 1] if stage2_steps < len(STAGE_2_SIGMAS) else STAGE_2_SIGMAS
+        sigmas_2 = stage2_sigmas(stage2_steps)
         s0 = sigmas_2[0]
         mx.random.seed(seed + 2)
         noisy = mx.random.normal(video_tokens_up.shape).astype(mx.bfloat16) * s0 + video_tokens_up * (1.0 - s0)

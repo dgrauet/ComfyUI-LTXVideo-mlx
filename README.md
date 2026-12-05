@@ -61,6 +61,22 @@ The `memory_profile` widget on `LTXVMLXCheckpointLoader` and `LTXVMLXTextEncoder
 **32GB Mac users:** the unsuffixed Standard variants will likely OOM in bf16. Open the LowVRAM variant for your pipeline, edit the loaders' `model_dir` from `dgrauet/ltx-2.3-mlx-q4` to `dgrauet/ltx-2.3-mlx-q8`, keep `memory_profile=low_vram`. This is the same memory pattern that worked before this release; only the q4 default is too aggressive for 32GB hardware that can run q8 comfortably.
 
 
+## LTX-2.5 on MLX
+
+The MLX nodes accept LTX-2.5 packs (`dgrauet/ltx-2.5-mlx`, `-q8`, `-q4`) as well as LTX-2.3 packs. The model generation is detected from the pack, so the same nodes and workflows work for both: set `model_dir` on **both** `LTXVMLXCheckpointLoader` and `LTXVMLXTextEncoderLoader` to the 2.5 pack.
+
+What changes on a 2.5 pack:
+
+- **Text encoder**: the pack bundles its own Gemma 4 text encoder, so `gemma_model_id` is ignored and no separate Gemma download happens.
+- **🍎 MLX Base Sampler** (distilled): runs the ancestral (SDE) Euler sampler the 2.5 distilled model was trained for. 2.3 packs keep deterministic Euler.
+- **Two-Stage / Two-Stage HQ samplers**: leave `distilled_lora` on `auto` to pick the LoRA the pack ships. TeaCache is rejected with an error, because its coefficients are calibrated on LTX-2.3 only.
+- **Image conditioning**: the first-frame image is re-compressed at the CRF the model generation was trained with (18 on 2.5, 33 on 2.3).
+
+Not available yet in the MLX nodes: auto-predicted duration (`num_frames` stays explicit), the diffusion video decoder, DFR and HDR IC-LoRA. The IC-LoRA sampler loads 2.5 packs, but needs an IC-LoRA trained for 2.5.
+
+Memory: the 2.5 q8 text encoder peaks around 20GB while encoding (about 14GB for Gemma 3 on 2.3), so on a 32GB Mac use `memory_profile=low_vram` and expect the first run after a cold start to be slow while the weights are read from disk.
+
+
 ## Quick Start 🚀
 
 We recommend using the LTX-2 workflows available in Comfy Manager.

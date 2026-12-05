@@ -115,51 +115,20 @@ class LazyMLXVAE:
     def load_encoder(self):
         if self.encoder is not None:
             return
-        from ltx_core_mlx.model.video_vae.video_vae import VideoEncoder
-        from ltx_core_mlx.utils.memory import aggressive_cleanup
-        from ltx_core_mlx.utils.weights import load_split_safetensors
+        # Upstream blocks resolve the per-generation file names
+        # (vae_encoder / vae_encoder_conv) and key remaps.
+        from ltx_pipelines_mlx.utils.blocks import ImageConditioner
 
-        self.encoder = VideoEncoder()
-        enc_weights = load_split_safetensors(self.model_dir / "vae_encoder.safetensors", prefix="vae_encoder.")
-        enc_weights = {
-            k.replace("._mean_of_means", ".mean_of_means").replace("._std_of_means", ".std_of_means"): v
-            for k, v in enc_weights.items()
-        }
-        self.encoder.load_weights(list(enc_weights.items()))
-        aggressive_cleanup()
+        self.encoder = ImageConditioner(self.model_dir).load()
 
     def load_decoders(self):
-        from ltx_core_mlx.utils.memory import aggressive_cleanup
-        from ltx_core_mlx.utils.weights import load_split_safetensors, remap_audio_vae_keys
+        from ltx_pipelines_mlx.utils.blocks import AudioDecoder, VideoDecoder
 
         if self.decoder is None:
-            from ltx_core_mlx.model.video_vae.video_vae import VideoDecoder
+            self.decoder = VideoDecoder(self.model_dir, verbose=False).load()
 
-            self.decoder = VideoDecoder()
-            vae_weights = load_split_safetensors(self.model_dir / "vae_decoder.safetensors", prefix="vae_decoder.")
-            self.decoder.load_weights(list(vae_weights.items()))
-            aggressive_cleanup()
-
-        if self.audio_decoder is None:
-            from ltx_core_mlx.model.audio_vae.audio_vae import AudioVAEDecoder
-
-            self.audio_decoder = AudioVAEDecoder()
-            audio_weights = load_split_safetensors(self.model_dir / "audio_vae.safetensors", prefix="audio_vae.decoder.")
-            all_audio = load_split_safetensors(self.model_dir / "audio_vae.safetensors", prefix="audio_vae.")
-            for k, v in all_audio.items():
-                if k.startswith("per_channel_statistics."):
-                    audio_weights[k] = v
-            audio_weights = remap_audio_vae_keys(audio_weights)
-            self.audio_decoder.load_weights(list(audio_weights.items()))
-            aggressive_cleanup()
-
-        if self.vocoder is None:
-            from ltx_core_mlx.model.audio_vae.bwe import VocoderWithBWE
-
-            self.vocoder = VocoderWithBWE()
-            vocoder_weights = load_split_safetensors(self.model_dir / "vocoder.safetensors", prefix="vocoder.")
-            self.vocoder.load_weights(list(vocoder_weights.items()))
-            aggressive_cleanup()
+        if self.audio_decoder is None or self.vocoder is None:
+            self.audio_decoder, self.vocoder = AudioDecoder(self.model_dir).load()
 
     def unload_encoder(self):
         self.encoder = None
@@ -230,7 +199,7 @@ class LTXVMLXCheckpointLoader:
 
 
 class LTXVMLXTextEncoderLoader:
-    """Load Gemma-3 text encoder in MLX format."""
+    """Load the Gemma text encoder in MLX format (Gemma 3 for LTX-2.3, pack-local Gemma 4 for LTX-2.5)."""
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -242,7 +211,10 @@ class LTXVMLXTextEncoderLoader:
                 }),
                 "gemma_model_id": ("STRING", {
                     "default": "mlx-community/gemma-3-12b-it-4bit",
-                    "tooltip": "HuggingFace repo ID for Gemma model",
+                    "tooltip": (
+                        "HuggingFace repo ID for the Gemma 3 model (LTX-2.3 packs). Ignored on "
+                        "LTX-2.5 packs, which bundle their own Gemma 4 text encoder."
+                    ),
                 }),
             },
             "optional": {
@@ -279,6 +251,7 @@ class LTXVMLXTextEncoderLoader:
     ):
         from ltx_core_mlx.model.transformer.model import LTXModelConfig
         from ltx_core_mlx.text_encoders.gemma.encoders.base_encoder import GemmaLanguageModel
+        from ltx_core_mlx.text_encoders.gemma.encoders.encoder_configurator import select_text_encoder
         from ltx_core_mlx.text_encoders.gemma.feature_extractor import GemmaFeaturesExtractorV2
         from ltx_core_mlx.utils.memory import aggressive_cleanup
         from ltx_core_mlx.utils.weights import load_split_safetensors
@@ -291,15 +264,32 @@ class LTXVMLXTextEncoderLoader:
 
         resolved = _resolve_model_dir(model_dir)
 
-        gemma = GemmaLanguageModel()
-        gemma.load(gemma_model_id)
+        # LTX-2.5 packs bundle their own Gemma 4 text tower; 2.3 packs use a
+        # separate Gemma 3 download. Mirrors ltx-2-mlx PromptEncoder.load().
+        encoder_kind = select_text_encoder(resolved)
+        if encoder_kind == "gemma4":
+            from ltx_core_mlx.text_encoders.gemma.encoders.gemma4_encoder import Gemma4TextEncoder
+
+            gemma = Gemma4TextEncoder()
+            gemma.load(resolved)
+        else:
+            gemma = GemmaLanguageModel()
+            gemma.load(gemma_model_id)
         aggressive_cleanup()
 
         # The connectors read frequencies_precision from the checkpoint config
-        # independently of the DiT; mirror ltx-2-mlx PromptEncoder.load().
+        # independently of the DiT.
         double_precision_rope = LTXModelConfig.from_checkpoint_dir(resolved).double_precision_rope
         feature_extractor = GemmaFeaturesExtractorV2(double_precision_rope=double_precision_rope)
         connector_weights = load_split_safetensors(resolved / "connector.safetensors", prefix="connector.")
+        if encoder_kind == "gemma4":
+            # The 2.5 connector file only carries the two connector stacks; the
+            # text_embedding_projection tensors ship inside text_encoder.safetensors.
+            projection_weights = load_split_safetensors(
+                resolved / "text_encoder.safetensors",
+                prefix="text_encoder.text_embedding_projection.",
+            )
+            connector_weights.update({f"text_embedding_projection.{k}": v for k, v in projection_weights.items()})
         feature_extractor.connector.load_weights(list(connector_weights.items()))
         aggressive_cleanup()
 
