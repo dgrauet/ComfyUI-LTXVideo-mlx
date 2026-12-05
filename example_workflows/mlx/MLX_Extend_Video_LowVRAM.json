@@ -225,6 +225,7 @@
       "widgets_values": [
         24,
         42,
+        "fixed",
         30,
         "after"
       ]

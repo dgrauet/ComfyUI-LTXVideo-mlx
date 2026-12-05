@@ -257,6 +257,7 @@
         576,
         65,
         42,
+        "fixed",
         30,
         3,
         "transformer-dev.safetensors",
