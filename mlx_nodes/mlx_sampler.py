@@ -975,6 +975,14 @@ class LTXVMLXICLoRASampler:
             fused_sd = apply_loras(model_sd, [LoraStateDictWithStrength(lora_sd, lora_strength)])
             apply_quantization(dit, fused_sd.sd)
             dit.load_weights(list(fused_sd.sd.items()))
+            # Same as the two-stage fusion: drop the pre-fusion weights and the
+            # LoRA, then materialize block by block, or all three stay resident
+            # through stage 1 (~56GB peak on a q8 pack).
+            del fused_sd, model_sd, model_weights, lora_sd
+            aggressive_cleanup()
+            for block in dit.transformer_blocks:
+                _materialize(block.parameters())
+            _materialize(dit.parameters())
             aggressive_cleanup()
 
         # --- Stage 1: Half-res with IC-LoRA ---
@@ -1058,8 +1066,11 @@ class LTXVMLXICLoRASampler:
         del upsampler
         vae.unload_encoder()
 
-        # Reload clean transformer (without LoRA)
+        # Reload clean transformer (without LoRA). Drop the local reference to
+        # the fused one first, or both transformers are resident during stage 2.
+        del dit
         model.unload()
+        aggressive_cleanup()
         model.load()
 
         video_tokens_up, _ = video_patchifier.patchify(video_upscaled)
