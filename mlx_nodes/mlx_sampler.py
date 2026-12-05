@@ -19,6 +19,37 @@ def _materialize(*arrays):
     mx.eval(*arrays)  # noqa: S307 - MLX graph evaluation, not Python eval
 
 
+def _load_dev_transformer(model_dir, dev_transformer: str):
+    """Load the dev (non-distilled) transformer the guided samplers run on.
+
+    The config comes from the checkpoint so av_ca_timestep_scale_multiplier is
+    1000 (not the dataclass default 1), which mis-weights audio cross-modal
+    gating otherwise. See ltx-2-mlx#37/#39.
+
+    Raises:
+        FileNotFoundError: when the pack has no dev transformer. CFG guidance
+            on the distilled weights runs but degrades the output.
+    """
+    from ltx_core_mlx.model.transformer.model import LTXModel, LTXModelConfig
+    from ltx_core_mlx.utils.memory import aggressive_cleanup
+    from ltx_core_mlx.utils.weights import apply_quantization, load_split_safetensors
+
+    dev_path = model_dir / dev_transformer
+    if not dev_path.exists():
+        raise FileNotFoundError(
+            f"Dev transformer not found: {dev_path}. The guided samplers need the dev model for CFG guidance."
+        )
+    dit = LTXModel(LTXModelConfig.from_checkpoint_dir(model_dir))
+    weights = load_split_safetensors(dev_path, prefix="transformer.")
+    apply_quantization(dit, weights)
+    dit.load_weights(list(weights.items()))
+    # Keep no second reference to the weights: a lingering dict would pin a
+    # copy that a later LoRA fusion is meant to replace.
+    del weights
+    aggressive_cleanup()
+    return dit
+
+
 class LTXVMLXBaseSampler:
     """Text-to-Video and Image-to-Video sampling using MLX on Apple Silicon."""
 
@@ -246,7 +277,7 @@ def _run_two_stage_pipeline(
     from ltx_core_mlx.loader.fuse_loras import apply_loras
     from ltx_core_mlx.loader.primitives import LoraStateDictWithStrength, StateDict
     from ltx_core_mlx.loader.sd_ops import LTXV_LORA_COMFY_RENAMING_MAP
-    from ltx_core_mlx.model.transformer.model import LTXModel, LTXModelConfig, X0Model
+    from ltx_core_mlx.model.transformer.model import X0Model
     from ltx_core_mlx.utils.image import prepare_image_for_encoding
     from ltx_core_mlx.utils.memory import aggressive_cleanup
     from ltx_core_mlx.utils.positions import (
@@ -254,7 +285,6 @@ def _run_two_stage_pipeline(
         compute_audio_token_count,
         compute_video_positions,
     )
-    from ltx_core_mlx.utils.weights import apply_quantization, load_split_safetensors
     from ltx_pipelines_mlx.scheduler import ltx2_schedule
     from ltx_pipelines_mlx.utils.samplers import denoise_loop, guided_denoise_loop, res2s_denoise_loop
 
@@ -284,19 +314,7 @@ def _run_two_stage_pipeline(
     vae.load_encoder()
 
     # --- Load dev transformer ---
-    # Config from checkpoint so av_ca_timestep_scale_multiplier=1000 (not the
-    # dataclass default 1) — mis-weights audio cross-modal gating otherwise.
-    # See ltx-2-mlx#37/#39.
-    dev_path = model_dir / dev_transformer
-    config = LTXModelConfig.from_checkpoint_dir(model_dir)
-    dit = LTXModel(config)
-    weights = load_split_safetensors(dev_path, prefix="transformer.")
-    apply_quantization(dit, weights)
-    dit.load_weights(list(weights.items()))
-    # Keep no second reference to the weights: the LoRA fusion below replaces
-    # them, and a lingering dict would pin the pre-fusion copy for all of stage 2.
-    del weights
-    aggressive_cleanup()
+    dit = _load_dev_transformer(model_dir, dev_transformer)
 
     # --- Load upsampler ---
     upsampler = load_upsampler(model_dir)
@@ -688,7 +706,12 @@ class LTXVMLXTwoStageHQSampler:
 
 
 class LTXVMLXExtendSampler:
-    """Extend existing video using MLX on Apple Silicon."""
+    """Extend existing video using MLX on Apple Silicon.
+
+    Runs the dev transformer with CFG/STG guidance, as upstream
+    ``RetakePipeline.extend`` does. The loader's distilled transformer is not
+    used.
+    """
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -705,6 +728,7 @@ class LTXVMLXExtendSampler:
             "optional": {
                 "direction": (["after", "before"], {"default": "after"}),
                 "guider_config": ("LTXV_MLX_GUIDER_CONFIG",),
+                "dev_transformer": ("STRING", {"default": "transformer-dev.safetensors"}),
             },
         }
 
@@ -724,6 +748,7 @@ class LTXVMLXExtendSampler:
         steps: int = 30,
         direction: str = "after",
         guider_config: dict | None = None,
+        dev_transformer: str = "transformer-dev.safetensors",
     ):
         import numpy as np
 
@@ -785,7 +810,9 @@ class LTXVMLXExtendSampler:
         video_positions = compute_video_positions(F, H, W)
         audio_positions = compute_audio_positions(audio_T)
 
-        video_state = create_initial_state(video_shape, seed, positions=video_positions)
+        # tokens_per_frame marks the first latent frame as a single-pixel-frame
+        # token (keyframes_mask), which LTX-2.5 embeds; 2.3 models ignore it.
+        video_state = create_initial_state(video_shape, seed, positions=video_positions, tokens_per_frame=H * W)
         audio_state = create_initial_state(audio_shape, seed + 1, positions=audio_positions)
 
         # Apply conditioning from source frames
@@ -806,9 +833,11 @@ class LTXVMLXExtendSampler:
         video_state = noise_latent_state(video_state, sigma=1.0, seed=seed)
         audio_state = noise_latent_state(audio_state, sigma=1.0, seed=seed + 1)
 
-        # Load transformer
-        model.load()
-        dit = model.transformer
+        # Load the dev transformer: guidance needs the non-distilled weights.
+        # Free the loader's distilled transformer first if an earlier node
+        # left it resident, so the two never coexist.
+        model.unload()
+        dit = _load_dev_transformer(model.model_dir, dev_transformer)
 
         # Sigma schedule
         num_tokens = F * H * W
@@ -825,8 +854,13 @@ class LTXVMLXExtendSampler:
             video_params = guider_config["video_params"]
             audio_params = guider_config["audio_params"]
         else:
-            video_params = MultiModalGuiderParams(cfg_scale=3.0, rescale_scale=0.7, modality_scale=3.0, stg_blocks=[28])
-            audio_params = MultiModalGuiderParams(cfg_scale=7.0, rescale_scale=0.7, modality_scale=3.0, stg_blocks=[28])
+            # Upstream RetakePipeline.extend defaults (cfg 3.0 / 7.0, stg 1.0).
+            video_params = MultiModalGuiderParams(
+                cfg_scale=3.0, stg_scale=1.0, rescale_scale=0.7, modality_scale=3.0, stg_blocks=[28]
+            )
+            audio_params = MultiModalGuiderParams(
+                cfg_scale=7.0, stg_scale=1.0, rescale_scale=0.7, modality_scale=3.0, stg_blocks=[28]
+            )
 
         video_factory = create_multimodal_guider_factory(video_params, negative_context=neg_video_embeds)
         audio_factory = create_multimodal_guider_factory(audio_params, negative_context=neg_audio_embeds)
@@ -841,10 +875,9 @@ class LTXVMLXExtendSampler:
             audio_guider_factory=audio_factory,
             sigmas=sigmas,
         )
+        # Free the dev transformer before the decoders load
+        del x0_model, dit
         aggressive_cleanup()
-
-        # Free transformer, load decoders
-        model.unload()
 
         # Unpatchify
         video_latent = video_patchifier.unpatchify(output.video_latent, (F, H, W))
