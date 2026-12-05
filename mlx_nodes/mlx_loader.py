@@ -277,6 +277,7 @@ class LTXVMLXTextEncoderLoader:
         force_reload: bool = False,
         memory_profile: str = MEMORY_PROFILE_STANDARD,
     ):
+        from ltx_core_mlx.model.transformer.model import LTXModelConfig
         from ltx_core_mlx.text_encoders.gemma.encoders.base_encoder import GemmaLanguageModel
         from ltx_core_mlx.text_encoders.gemma.feature_extractor import GemmaFeaturesExtractorV2
         from ltx_core_mlx.utils.memory import aggressive_cleanup
@@ -294,7 +295,10 @@ class LTXVMLXTextEncoderLoader:
         gemma.load(gemma_model_id)
         aggressive_cleanup()
 
-        feature_extractor = GemmaFeaturesExtractorV2()
+        # The connectors read frequencies_precision from the checkpoint config
+        # independently of the DiT; mirror ltx-2-mlx PromptEncoder.load().
+        double_precision_rope = LTXModelConfig.from_checkpoint_dir(resolved).double_precision_rope
+        feature_extractor = GemmaFeaturesExtractorV2(double_precision_rope=double_precision_rope)
         connector_weights = load_split_safetensors(resolved / "connector.safetensors", prefix="connector.")
         feature_extractor.connector.load_weights(list(connector_weights.items()))
         aggressive_cleanup()
