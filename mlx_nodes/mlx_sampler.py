@@ -131,7 +131,9 @@ class LTXVMLXBaseSampler:
         audio_positions = compute_audio_positions(audio_T)
 
         # Create initial noise state
-        video_state = create_initial_state(video_shape, seed, positions=video_positions)
+        # tokens_per_frame marks the first latent frame as a single-pixel-frame
+        # token (keyframes_mask), which LTX-2.5 embeds; 2.3 models ignore it.
+        video_state = create_initial_state(video_shape, seed, positions=video_positions, tokens_per_frame=H * W)
         audio_state = create_initial_state(audio_shape, seed + 1, positions=audio_positions)
 
         # Image-to-Video conditioning (needs VAE encoder)
@@ -267,6 +269,7 @@ def _run_two_stage_pipeline(
         VideoLatentPatchifier,
         compute_video_latent_shape,
     )
+    from ltx_core_mlx.conditioning.mask_utils import first_frame_keyframes_mask
     from ltx_core_mlx.conditioning.types.latent_cond import (
         LatentState,
         VideoConditionByLatentIndex,
@@ -329,7 +332,11 @@ def _run_two_stage_pipeline(
     video_positions_1 = compute_video_positions(F, H_half, W_half)
     audio_positions = compute_audio_positions(audio_T)
 
-    video_state = create_initial_state(video_shape, seed, positions=video_positions_1)
+    # Every video state marks its first latent frame (keyframes_mask), at the
+    # stage's own resolution; LTX-2.5 embeds the marker, 2.3 models ignore it.
+    video_state = create_initial_state(
+        video_shape, seed, positions=video_positions_1, tokens_per_frame=H_half * W_half
+    )
     audio_state = create_initial_state(audio_shape, seed + 1, positions=audio_positions)
 
     # I2V conditioning at half resolution
@@ -490,11 +497,13 @@ def _run_two_stage_pipeline(
 
     video_positions_2 = compute_video_positions(F, H_full, W_full)
 
+    denoise_mask_2 = mx.ones((1, video_tokens.shape[1], 1), dtype=mx.bfloat16)
     video_state_2 = LatentState(
         latent=noisy_tokens,
         clean_latent=video_tokens,
-        denoise_mask=mx.ones((1, video_tokens.shape[1], 1), dtype=mx.bfloat16),
+        denoise_mask=denoise_mask_2,
         positions=video_positions_2,
+        keyframes_mask=first_frame_keyframes_mask(denoise_mask_2, H_full * W_full),
     )
 
     if conditionings_2:
@@ -954,6 +963,7 @@ class LTXVMLXICLoRASampler:
         from safetensors import safe_open
 
         from ltx_core_mlx.components.patchifiers import AudioPatchifier, VideoLatentPatchifier, compute_video_latent_shape
+        from ltx_core_mlx.conditioning.mask_utils import first_frame_keyframes_mask
         from ltx_core_mlx.conditioning.types.attention_strength_wrapper import ConditioningItemAttentionStrengthWrapper
         from ltx_core_mlx.conditioning.types.latent_cond import (
             LatentState, VideoConditionByLatentIndex, apply_conditioning, create_initial_state, noise_latent_state,
@@ -1025,7 +1035,11 @@ class LTXVMLXICLoRASampler:
         audio_T = compute_audio_token_count(num_frames)
         video_positions_1 = compute_video_positions(F, H_half, W_half)
         audio_positions = compute_audio_positions(audio_T)
-        video_state = create_initial_state((1, F * H_half * W_half, 128), seed, positions=video_positions_1)
+        # First-frame marker (keyframes_mask); the reference conditioning
+        # extends it over the appended reference tokens.
+        video_state = create_initial_state(
+            (1, F * H_half * W_half, 128), seed, positions=video_positions_1, tokens_per_frame=H_half * W_half
+        )
         audio_state = create_initial_state((1, audio_T, 128), seed + 1, positions=audio_positions)
 
         # Optional I2V
@@ -1112,9 +1126,10 @@ class LTXVMLXICLoRASampler:
         mx.random.seed(seed + 2)
         noisy = mx.random.normal(video_tokens_up.shape).astype(mx.bfloat16) * s0 + video_tokens_up * (1.0 - s0)
 
-        vs2 = LatentState(latent=noisy, clean_latent=video_tokens_up,
-                          denoise_mask=mx.ones((1, video_tokens_up.shape[1], 1), dtype=mx.bfloat16),
-                          positions=compute_video_positions(F, H_full, W_full))
+        mask_2 = mx.ones((1, video_tokens_up.shape[1], 1), dtype=mx.bfloat16)
+        vs2 = LatentState(latent=noisy, clean_latent=video_tokens_up, denoise_mask=mask_2,
+                          positions=compute_video_positions(F, H_full, W_full),
+                          keyframes_mask=first_frame_keyframes_mask(mask_2, H_full * W_full))
         if conds_2:
             vs2 = apply_conditioning(vs2, conds_2, (F, H_full, W_full))
 
