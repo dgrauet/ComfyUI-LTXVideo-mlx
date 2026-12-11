@@ -1,6 +1,6 @@
 {
-  "last_node_id": 9,
-  "last_link_id": 11,
+  "last_node_id": 10,
+  "last_link_id": 12,
   "nodes": [
     {
       "id": 1,
@@ -132,24 +132,12 @@
       "mode": 0,
       "outputs": [
         {
-          "name": "IMAGE",
-          "type": "IMAGE",
+          "name": "VIDEO",
+          "type": "VIDEO",
           "links": [
-            5
+            12
           ],
           "slot_index": 0
-        },
-        {
-          "name": "AUDIO",
-          "type": "AUDIO",
-          "links": [],
-          "slot_index": 1
-        },
-        {
-          "name": "video_info",
-          "type": "VHS_VIDEOINFO",
-          "links": [],
-          "slot_index": 2
         }
       ],
       "properties": {
@@ -308,6 +296,66 @@
       "widgets_values": [
         "mlx_iclora_output"
       ]
+    },
+    {
+      "id": 10,
+      "type": "GetVideoComponents",
+      "pos": [
+        420,
+        420
+      ],
+      "size": [
+        270,
+        126
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 12
+        }
+      ],
+      "outputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "links": [
+            5
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "links": [],
+          "slot_index": 1
+        },
+        {
+          "name": "fps",
+          "type": "FLOAT",
+          "links": [],
+          "slot_index": 2
+        },
+        {
+          "name": "bit_depth",
+          "type": "COMBO",
+          "links": [],
+          "slot_index": 3
+        },
+        {
+          "name": "color_space",
+          "type": "COMBO",
+          "links": [],
+          "slot_index": 4
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "GetVideoComponents"
+      },
+      "widgets_values": []
     }
   ],
   "links": [
@@ -345,7 +393,7 @@
     ],
     [
       5,
-      4,
+      10,
       0,
       5,
       3,
@@ -372,6 +420,14 @@
       6,
       0,
       7,
+      0,
+      "VIDEO"
+    ],
+    [
+      12,
+      4,
+      0,
+      10,
       0,
       "VIDEO"
     ]

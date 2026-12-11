@@ -50,6 +50,45 @@ def _load_dev_transformer(model_dir, dev_transformer: str):
     return dit
 
 
+def _encode_source_audio(model_dir, audio: dict, num_frames: int, frame_rate: float = 24.0):
+    """Encode a ComfyUI AUDIO dict into ``(1, T, 128)`` audio tokens covering ``num_frames``.
+
+    Mirrors upstream ``encode_source_audio_latent``: stereo, 16 kHz, cut to the
+    clip duration. The result is padded with zeros or cut to exactly the audio
+    token count of a ``num_frames`` clip, so it lines up with the video tokens.
+    """
+    import torchaudio.functional as AF
+
+    from ltx_core_mlx.components.patchifiers import AudioPatchifier
+    from ltx_core_mlx.model.audio_vae import encode_audio
+    from ltx_core_mlx.utils.positions import compute_audio_token_count
+    from ltx_pipelines_mlx.utils.blocks import AudioConditioner
+
+    target_sr = 16000
+    waveform = audio["waveform"][0].float().cpu()  # (channels, samples)
+    if waveform.shape[0] == 1:
+        waveform = waveform.repeat(2, 1)
+    waveform = waveform[:2]
+    sample_rate = int(audio["sample_rate"])
+    if sample_rate != target_sr:
+        waveform = AF.resample(waveform, sample_rate, target_sr)
+    waveform = waveform[:, : round(num_frames / frame_rate * target_sr)]
+
+    def _encode(encoder, processor):
+        latent = encode_audio(mx.array(waveform.numpy())[None], target_sr, encoder, processor)
+        _materialize(latent)
+        return latent
+
+    latent = AudioConditioner(model_dir)(_encode, free_after=True)
+    tokens, _ = AudioPatchifier().patchify(latent.astype(mx.bfloat16))
+
+    target_T = compute_audio_token_count(num_frames, frame_rate=frame_rate)
+    if tokens.shape[1] < target_T:
+        pad = mx.zeros((1, target_T - tokens.shape[1], tokens.shape[2]), dtype=tokens.dtype)
+        tokens = mx.concatenate([tokens, pad], axis=1)
+    return tokens[:, :target_T]
+
+
 class LTXVMLXBaseSampler:
     """Text-to-Video and Image-to-Video sampling using MLX on Apple Silicon."""
 
@@ -719,7 +758,9 @@ class LTXVMLXExtendSampler:
 
     Runs the dev transformer with CFG/STG guidance, as upstream
     ``RetakePipeline.extend`` does. The loader's distilled transformer is not
-    used.
+    used. With ``source_audio`` connected, the source clip's audio is preserved
+    and only the audio of the added frames is generated; without it the whole
+    audio track is generated.
     """
 
     @classmethod
@@ -738,6 +779,12 @@ class LTXVMLXExtendSampler:
                 "direction": (["after", "before"], {"default": "after"}),
                 "guider_config": ("LTXV_MLX_GUIDER_CONFIG",),
                 "dev_transformer": ("STRING", {"default": "transformer-dev.safetensors"}),
+                "source_audio": ("AUDIO", {
+                    "tooltip": (
+                        "Audio track of the source video (24 fps assumed). When connected, it is "
+                        "kept and only the audio of the added frames is generated."
+                    ),
+                }),
             },
         }
 
@@ -758,6 +805,7 @@ class LTXVMLXExtendSampler:
         direction: str = "after",
         guider_config: dict | None = None,
         dev_transformer: str = "transformer-dev.safetensors",
+        source_audio: dict | None = None,
     ):
         import numpy as np
 
@@ -767,6 +815,7 @@ class LTXVMLXExtendSampler:
             compute_video_latent_shape,
         )
         from ltx_core_mlx.conditioning.types.latent_cond import (
+            LatentState,
             VideoConditionByLatentIndex,
             apply_conditioning,
             create_initial_state,
@@ -822,7 +871,25 @@ class LTXVMLXExtendSampler:
         # tokens_per_frame marks the first latent frame as a single-pixel-frame
         # token (keyframes_mask), which LTX-2.5 embeds; 2.3 models ignore it.
         video_state = create_initial_state(video_shape, seed, positions=video_positions, tokens_per_frame=H * W)
-        audio_state = create_initial_state(audio_shape, seed + 1, positions=audio_positions)
+        if source_audio is None:
+            audio_state = create_initial_state(audio_shape, seed + 1, positions=audio_positions)
+        else:
+            # Keep the source audio (denoise mask 0) and generate only the
+            # tokens of the added frames, as upstream RetakePipeline.extend.
+            src_audio_tokens = _encode_source_audio(model.model_dir, source_audio, src_frames)
+            src_audio_T = min(src_audio_tokens.shape[1], audio_T)
+            src_audio_tokens = src_audio_tokens[:, :src_audio_T]
+            new_audio_T = audio_T - src_audio_T
+            kept = (src_audio_tokens, mx.zeros((1, src_audio_T, 1), dtype=mx.bfloat16))
+            added = (mx.zeros((1, new_audio_T, 128), dtype=mx.bfloat16), mx.ones((1, new_audio_T, 1), dtype=mx.bfloat16))
+            order = (kept, added) if direction == "after" else (added, kept)
+            clean_audio = mx.concatenate([part[0] for part in order], axis=1)
+            audio_state = LatentState(
+                latent=clean_audio,
+                clean_latent=clean_audio,
+                denoise_mask=mx.concatenate([part[1] for part in order], axis=1),
+                positions=audio_positions,
+            )
 
         # Apply conditioning from source frames
         source_tokens = source_latent.transpose(0, 2, 3, 4, 1).reshape(1, -1, 128)
