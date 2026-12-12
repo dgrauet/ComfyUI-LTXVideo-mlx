@@ -1,6 +1,6 @@
 {
   "last_node_id": 9,
-  "last_link_id": 12,
+  "last_link_id": 14,
   "nodes": [
     {
       "id": 1,
@@ -193,6 +193,15 @@
           "type": "AUDIO",
           "link": 12,
           "shape": 7
+        },
+        {
+          "name": "frame_rate",
+          "type": "FLOAT",
+          "widget": {
+            "name": "frame_rate"
+          },
+          "link": 13,
+          "shape": 7
         }
       ],
       "outputs": [
@@ -222,7 +231,8 @@
         "fixed",
         30,
         "after",
-        "transformer-dev.safetensors"
+        "transformer-dev.safetensors",
+        24.0
       ]
     },
     {
@@ -250,6 +260,14 @@
           "type": "AUDIO",
           "link": 8,
           "shape": 7
+        },
+        {
+          "name": "fps",
+          "type": "FLOAT",
+          "widget": {
+            "name": "fps"
+          },
+          "link": 14
         }
       ],
       "outputs": [
@@ -339,7 +357,10 @@
         {
           "name": "fps",
           "type": "FLOAT",
-          "links": [],
+          "links": [
+            13,
+            14
+          ],
           "slot_index": 2
         },
         {
@@ -441,6 +462,22 @@
       5,
       5,
       "AUDIO"
+    ],
+    [
+      13,
+      9,
+      2,
+      5,
+      6,
+      "FLOAT"
+    ],
+    [
+      14,
+      9,
+      2,
+      6,
+      2,
+      "FLOAT"
     ]
   ],
   "groups": [],

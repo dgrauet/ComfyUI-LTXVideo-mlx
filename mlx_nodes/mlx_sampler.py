@@ -781,8 +781,15 @@ class LTXVMLXExtendSampler:
                 "dev_transformer": ("STRING", {"default": "transformer-dev.safetensors"}),
                 "source_audio": ("AUDIO", {
                     "tooltip": (
-                        "Audio track of the source video (24 fps assumed). When connected, it is "
-                        "kept and only the audio of the added frames is generated."
+                        "Audio track of the source video. When connected, it is kept and only "
+                        "the audio of the added frames is generated."
+                    ),
+                }),
+                "frame_rate": ("FLOAT", {
+                    "default": 24.0, "min": 1.0, "max": 120.0, "step": 0.01,
+                    "tooltip": (
+                        "Frame rate of the source video. Sets the audio length and the audio/video "
+                        "alignment; save the result at the same rate."
                     ),
                 }),
             },
@@ -806,6 +813,7 @@ class LTXVMLXExtendSampler:
         guider_config: dict | None = None,
         dev_transformer: str = "transformer-dev.safetensors",
         source_audio: dict | None = None,
+        frame_rate: float = 24.0,
     ):
         import numpy as np
 
@@ -862,10 +870,10 @@ class LTXVMLXExtendSampler:
 
         F, H, W = compute_video_latent_shape(total_frames, height, width)
         video_shape = (1, F * H * W, 128)
-        audio_T = compute_audio_token_count(total_frames)
+        audio_T = compute_audio_token_count(total_frames, frame_rate=frame_rate)
         audio_shape = (1, audio_T, 128)
 
-        video_positions = compute_video_positions(F, H, W)
+        video_positions = compute_video_positions(F, H, W, frame_rate=frame_rate)
         audio_positions = compute_audio_positions(audio_T)
 
         # tokens_per_frame marks the first latent frame as a single-pixel-frame
@@ -876,7 +884,7 @@ class LTXVMLXExtendSampler:
         else:
             # Keep the source audio (denoise mask 0) and generate only the
             # tokens of the added frames, as upstream RetakePipeline.extend.
-            src_audio_tokens = _encode_source_audio(model.model_dir, source_audio, src_frames)
+            src_audio_tokens = _encode_source_audio(model.model_dir, source_audio, src_frames, frame_rate)
             src_audio_T = min(src_audio_tokens.shape[1], audio_T)
             src_audio_tokens = src_audio_tokens[:, :src_audio_T]
             new_audio_T = audio_T - src_audio_T
