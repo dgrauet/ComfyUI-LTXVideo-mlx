@@ -79,6 +79,8 @@ Ready-made LTX-2.5 workflows live in `example_workflows/mlx/`, each with a `_Low
 * [`MLX_LTX-2.5_T2V_Single_Stage.json`](./example_workflows/mlx/MLX_LTX-2.5_T2V_Single_Stage.json) — distilled, 8 steps
 * [`MLX_LTX-2.5_T2V_I2V_Two_Stage.json`](./example_workflows/mlx/MLX_LTX-2.5_T2V_I2V_Two_Stage.json) — Euler + CFG, 30 + 3 steps
 * [`MLX_LTX-2.5_T2V_I2V_Two_Stage_HQ.json`](./example_workflows/mlx/MLX_LTX-2.5_T2V_I2V_Two_Stage_HQ.json) — res_2s + CFG, 15 + 3 steps
+* [`MLX_LTX-2.5_Extend_Video.json`](./example_workflows/mlx/MLX_LTX-2.5_Extend_Video.json) — extend a video with the dev transformer, 30 steps; keeps the source audio
+* [`MLX_LTX-2.5_ICLoRA.json`](./example_workflows/mlx/MLX_LTX-2.5_ICLoRA.json) — reference-conditioned generation with the 2.5 Pixel-Spatial-Upscaler IC-LoRA, 8 + 3 steps; keep the output at 768x512 or larger
 
 On a 32GB Mac, open the `_LowVRAM` variant and change `model_dir` on both loaders to `dgrauet/ltx-2.5-mlx-q8`.
 
